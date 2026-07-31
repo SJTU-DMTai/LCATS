@@ -3,6 +3,8 @@ import re
 import json
 import asyncio
 import subprocess
+import shutil
+import sys
 import pandas as pd
 import numpy as np
 from pathlib import Path
@@ -10,35 +12,45 @@ from autogen_agentchat.agents import AssistantAgent
 from autogen_agentchat.messages import TextMessage 
 from autogen_ext.models.openai import OpenAIChatCompletionClient
 
-# --- 核心配置 ---
-API_KEY = "[YOUR API KET]"
-MODEL_NAME = "deepseek/deepseek-v3.2"
-BASE_URL = "https://openrouter.ai/api/v1"
+# Model configuration
+API_KEY = os.getenv("OPENROUTER_API_KEY")
+MODEL_NAME = os.getenv("LCATS_LLM_MODEL", "deepseek/deepseek-v3.2")
+BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
 
 
-class STARPhase6:
+class LCATSPhase6:
     def __init__(self, data_name):
+        if not API_KEY:
+            raise RuntimeError(
+                "OPENROUTER_API_KEY is not set."
+            )
         self.data_name = data_name
-        self.base_root = Path("/root/autodl-tmp/LCATS")
+        script_dir = Path(__file__).resolve().parent
+        auto_root = script_dir
+        if (
+            not (script_dir / "data" / data_name).exists()
+            and (script_dir.parent / "data" / data_name).exists()
+        ):
+            auto_root = script_dir.parent
+        self.base_root = Path(
+            os.environ.get("LCATS_ROOT", auto_root)
+        ).expanduser().resolve()
         self.data_dir = self.base_root / "synthetic" / data_name
         self.meta_dir = self.base_root / "data" / data_name
         self.constraints_path = self.meta_dir / "constraints.json"
         self.verify_script_path = self.meta_dir / "verify_script.py"
+        self.real_data_path = self._resolve_real_data_path()
         self.feedback_path = self.data_dir / "reflexion_feedback.json"
         self.memory_path = self.data_dir / "memory_buffer.txt"
 
-        # ✅【新增】读取 Phase4 写入的 theta 轨迹
         self.theta_trace_path = self.data_dir / "theta_trace.json"
 
         self.task_type = self._get_task_type() 
         self.impacted_cols = self._load_constraints_cols()
 
-        # ✅【最小改动】允许环境变量覆盖（不删除原有 API_KEY）
-        api_key_eff = os.getenv("OPENROUTER_API_KEY", API_KEY)
-
         self.model_client = OpenAIChatCompletionClient(
-            model=MODEL_NAME, api_key=api_key_eff, base_url=BASE_URL,
-            model_info={"vision": False, "function_calling": True, "json_output": True, "family": "unknown"},
+            model=MODEL_NAME, api_key=API_KEY, base_url=BASE_URL,
+            model_info={"vision": False, "function_calling": True, "json_output": True, "structured_output": True, "family": "unknown"},
             timeout=120.0
         )
         self.agent = AssistantAgent("Reflexion_Expert", model_client=self.model_client)
@@ -47,13 +59,22 @@ class STARPhase6:
         with open(self.meta_dir / "info.json", 'r') as f:
             return json.load(f).get('task_type', 'classification')
 
+    def _resolve_real_data_path(self):
+        candidates = [
+            self.meta_dir / f"{self.data_name}.csv",
+            self.meta_dir / "train.csv",
+        ]
+        for path in candidates:
+            if path.exists():
+                return path
+        raise FileNotFoundError(f"No real data CSV found in {self.meta_dir}")
+
     def _load_constraints_cols(self):
         if not self.constraints_path.exists():
             return []
         with open(self.constraints_path, 'r') as f:
             return list({col for c in json.load(f) for col in c.get('cols', [])})
 
-    # ✅【新增】读取 constraints meta（用于 C_i 编号、worst constraints、focus columns）
     def _load_constraints_meta(self):
         if not self.constraints_path.exists():
             return []
@@ -61,19 +82,17 @@ class STARPhase6:
             obj = json.load(f)
         return obj if isinstance(obj, list) else []
 
-    # ✅【新增】读取上一轮 theta（给 Phase4 warm-start；Phase6写回 last_theta）
     def _load_last_theta(self):
         if not self.theta_trace_path.exists():
             return None
         try:
             trace = json.load(open(self.theta_trace_path, "r"))
             if isinstance(trace, list) and len(trace) > 0:
-                return trace[-1].get("theta", None)
+                return trace[-1].get("trials", trace[-1].get("theta", None))
         except:
             pass
         return None
 
-    # ✅【新增】迭代计数（从 feedback 里读 iter，否则从 memory 里估计）
     def _get_iter_idx(self):
         if self.feedback_path.exists():
             try:
@@ -83,7 +102,6 @@ class STARPhase6:
                     return int(obj["iter"]) + 1
             except:
                 pass
-        # fallback：用 memory 分隔符估计
         if self.memory_path.exists():
             try:
                 txt = open(self.memory_path, "r", encoding="utf-8").read()
@@ -93,7 +111,7 @@ class STARPhase6:
         return 1
 
     def _audit_hard_constraints(self, df):
-        """动态加载 verify_script.py 执行审计"""
+        """Load the generated verifier and return violation rates."""
         if not self.verify_script_path.exists():
             return {"error": "verify_script.py missing"}
         try:
@@ -108,28 +126,59 @@ class STARPhase6:
         except Exception as e:
             return {"error": str(e)}
 
-    def _audit_displacements(self, df_orig, df_algn):
-        """
-        全能审计器：处理数值、文本、二分类、多分类。
-        """
-        displacements = {}
-        cols = self.impacted_cols if self.impacted_cols else df_orig.columns
+    def _ks_distance(self, a, b):
+        a = pd.to_numeric(a, errors="coerce").dropna().to_numpy(dtype=float)
+        b = pd.to_numeric(b, errors="coerce").dropna().to_numpy(dtype=float)
+        if len(a) == 0 or len(b) == 0:
+            return 0.0
+        values = np.sort(np.unique(np.concatenate([a, b])))
+        cdf_a = np.searchsorted(np.sort(a), values, side="right") / len(a)
+        cdf_b = np.searchsorted(np.sort(b), values, side="right") / len(b)
+        return float(np.max(np.abs(cdf_a - cdf_b)))
 
+    def _tv_distance(self, a, b):
+        pa = a.astype(str).value_counts(normalize=True)
+        pb = b.astype(str).value_counts(normalize=True)
+        cats = sorted(set(pa.index) | set(pb.index))
+        return float(0.5 * sum(abs(float(pa.get(c, 0.0)) - float(pb.get(c, 0.0))) for c in cats))
+
+    def _audit_marginal_deviation(self, df_real, df_algn):
+        """
+        Paper Eq.(14): column-level feedback F_j = Dist(P_j^t, P_j^real).
+        Numerical columns use empirical KS distance; categorical columns use TV distance.
+        """
+        deviations = {}
+        cols = [c for c in df_algn.columns if c in df_real.columns]
         for col in cols:
-            if pd.api.types.is_numeric_dtype(df_orig[col]):
-                col_range = df_orig[col].max() - df_orig[col].min() + 1e-6
-                intensity = (df_algn[col] - df_orig[col]).abs().mean() / col_range
+            if pd.api.types.is_numeric_dtype(df_real[col]) and pd.api.types.is_numeric_dtype(df_algn[col]):
+                deviations[col] = round(self._ks_distance(df_algn[col], df_real[col]), 6)
             else:
-                intensity = (df_orig[col].astype(str) != df_algn[col].astype(str)).mean()
+                deviations[col] = round(self._tv_distance(df_algn[col], df_real[col]), 6)
 
-            displacements[col] = round(float(intensity), 6)
-        return displacements
+        if not deviations:
+            return {}
+        lo, hi = min(deviations.values()), max(deviations.values())
+        if hi > lo:
+            return {c: round((v - lo) / (hi - lo), 6) for c, v in deviations.items()}
+        return {c: 0.0 for c in deviations}
 
     def run_eval_all(self, data_path, namespace):
-        print(f"\n>>> [Eval] 分析分身: {namespace} (Task: {self.task_type})")
-        subprocess.run(["/root/miniconda3/envs/synthcity/bin/python", "eval/eval_density.py", "--dataname", self.data_name, "--model", namespace, "--path", data_path], cwd=self.base_root, check=True)
+        subprocess.run(
+            [
+                sys.executable,
+                "eval/eval_density.py",
+                "--dataname",
+                self.data_name,
+                "--model",
+                namespace,
+                "--path",
+                data_path,
+            ],
+            cwd=self.base_root,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
         
-        # ✅【修复】正确处理带索引列的CSV文件，添加 index_col=0
         shape_df = pd.read_csv(self.base_root / f"eval/density/{self.data_name}/{namespace}/shape.csv", index_col=0)
         if 'Score' in shape_df.columns:
             shape_score = shape_df['Score'].mean()
@@ -138,9 +187,8 @@ class STARPhase6:
         else:
             numeric_cols = shape_df.select_dtypes(include=[np.number]).columns
             shape_score = shape_df[numeric_cols[0]].mean() if len(numeric_cols) > 0 else 0.0
-            print(f"⚠️ shape.csv 中未找到 'Score' 或 'Quality Score' 列，使用 {numeric_cols[0] if len(numeric_cols) > 0 else 'default'}")
+            print(f"Shape score column fallback: {numeric_cols[0] if len(numeric_cols) > 0 else 'default'}")
         
-        # ✅【修复】正确处理带索引列的CSV文件，添加 index_col=0
         trend_df = pd.read_csv(self.base_root / f"eval/density/{self.data_name}/{namespace}/trend.csv", index_col=0)
         if 'Score' in trend_df.columns:
             trend_score = trend_df['Score'].mean()
@@ -149,42 +197,86 @@ class STARPhase6:
         else:
             numeric_cols = trend_df.select_dtypes(include=[np.number]).columns
             trend_score = trend_df[numeric_cols[0]].mean() if len(numeric_cols) > 0 else 0.0
-            print(f"⚠️ trend.csv 中未找到 'Score' 或 'Quality Score' 列，使用 {numeric_cols[0] if len(numeric_cols) > 0 else 'default'}")
+            print(f"Trend score column fallback: {numeric_cols[0] if len(numeric_cols) > 0 else 'default'}")
 
-        proc = subprocess.Popen(["/root/miniconda3/envs/synthcity/bin/python", "eval/eval_quality.py", "--dataname", self.data_name, "--model", namespace, "--path", data_path], 
+        proc = subprocess.Popen([sys.executable, "eval/eval_quality.py", "--dataname", self.data_name, "--model", namespace, "--path", data_path], 
                                 cwd=self.base_root, stdout=subprocess.PIPE, text=True)
         stdout, _ = proc.communicate()
         alpha = float(re.search(r"alpha precision:\s*([\d.]+)", stdout).group(1))
         beta = float(re.search(r"beta recall:\s*([\d.]+)", stdout).group(1))
 
-        subprocess.run(["/root/miniconda3/envs/synthcity/bin/python", "eval/eval_mle.py", "--dataname", self.data_name, "--model", namespace, "--path", data_path], cwd=self.base_root, check=True)
+        subprocess.run(
+            [
+                sys.executable,
+                "eval/eval_mle.py",
+                "--dataname",
+                self.data_name,
+                "--model",
+                namespace,
+                "--path",
+                data_path,
+            ],
+            cwd=self.base_root,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
         mle_file = self.base_root / f"eval/mle/{self.data_name}/{namespace}.json"
         with open(mle_file, 'r') as f:
             mle_data = json.load(f)
             section = mle_data.get('best_rmse_scores', {}) if self.task_type == 'regression' else mle_data.get('best_acc_scores', {})
-            first_model = list(section.keys())[0] if section else None
-            mle_val = section[first_model].get('RMSE', 999) if self.task_type == 'regression' else section[first_model].get('accuracy', 0)
+            if not section:
+                raise RuntimeError(f"Utility evaluator returned no model scores: {mle_file}")
+            metric_name = 'RMSE' if self.task_type == 'regression' else 'accuracy'
+            scored_models = [
+                (name, float(values[metric_name]))
+                for name, values in section.items()
+                if metric_name in values
+            ]
+            if not scored_models:
+                raise RuntimeError(f"Utility result has no {metric_name} values: {mle_file}")
+            if self.task_type == 'regression':
+                _, mle_val = min(scored_models, key=lambda item: item[1])
+            else:
+                _, mle_val = max(scored_models, key=lambda item: item[1])
 
         return {
             "alpha": alpha, "beta": beta, "mle": mle_val,
             "shapes": shape_score, "trends": trend_score
         }
 
-    async def generate_feedback_f(self, baseline, current, diffs, audit_results):
+    async def generate_feedback_f(self, baseline, current, diffs, marginal_deviation):
         history_context = ""
         if self.memory_path.exists():
             with open(self.memory_path, 'r', encoding='utf-8') as f:
-                history_context = f"\n历史迭代记录:\n{f.read()}\n"
+                history_context = f"\nPrevious iterations:\n{f.read()}\n"
 
-        prompt = "[YOUR PROMPT]"
+        prompt = f"""
+        ### ROLE: LCATS System Reflexion Expert
+        ### TASK: Audit alignment for **{self.task_type}**.
+        
+        ### 1. PERFORMANCE DELTA (Current - Baseline)
+        {json.dumps(diffs, indent=2)}
+
+        ### 2. COLUMN-LEVEL MARGINAL DISTRIBUTION DEVIATION F
+        *Numerical columns use KS distance; categorical columns use total variation distance. Values are normalized to [0, 1].*
+        {json.dumps(marginal_deviation, indent=2)}
+
+        ### 3. ACTIONABLE FEEDBACK
+        Focus on columns with high marginal deviation because they indicate distributional distortion after repair.
+        Suggest 'weight_multipliers' (e.g., 2.5 or 10.0) to protect these columns from excessive modification in the next iteration.
+        Return ONLY a JSON object:
+        {{
+            "diagnosis": "Analysis of Fidelity vs Constraint trade-off.",
+            "weight_adjustments": {{ "column_name": multiplier }},
+            "strategic_advice": "Advice for next iteration's weight reasoning."
+        }}
+        """
         msg = TextMessage(content=prompt, source="user")
         response = await self.agent.on_messages([msg], None)
         return response.chat_message.content
 
-    # ✅【新增】把 violations_algn(desc->rate) 转成 C_i->rate，并挑 worst_constraints
     def _build_constraint_rates_and_worst(self, violations_algn_by_desc, constraints_meta, topk=8):
         rates = {}
-        # 兼容 error 情况
         if isinstance(violations_algn_by_desc, dict) and "error" in violations_algn_by_desc:
             return {}, []
 
@@ -192,18 +284,14 @@ class STARPhase6:
             desc = c.get("desc", f"C_{i}")
             rates[f"C_{i}"] = float(violations_algn_by_desc.get(desc, 0.0))
 
-        # worst: 按 after 违约率降序，过滤 0
         worst = sorted([(cid, r) for cid, r in rates.items() if r > 0.0], key=lambda x: x[1], reverse=True)
         worst_ids = [cid for cid, _ in worst[:topk]]
         return rates, worst_ids
 
-    # ✅【新增】focus_columns：由位移 topK + worst_constraints 相关列联合得到
-    def _build_focus_columns(self, displacements, constraints_meta, worst_constraints, topk_disp=10):
-        # top displacement cols
-        items = sorted(displacements.items(), key=lambda x: x[1], reverse=True)
+    def _build_focus_columns(self, marginal_deviation, constraints_meta, worst_constraints, topk_disp=10):
+        items = sorted(marginal_deviation.items(), key=lambda x: x[1], reverse=True)
         top_cols = [c for c, v in items[:topk_disp] if v > 0.0]
 
-        # worst constraints -> cols
         worst_cols = []
         for cid in worst_constraints:
             try:
@@ -215,7 +303,6 @@ class STARPhase6:
             except:
                 pass
 
-        # union
         seen = set()
         out = []
         for c in top_cols + worst_cols:
@@ -224,67 +311,110 @@ class STARPhase6:
                 out.append(c)
         return out[:30]
 
-    # ✅【新增】单标量 score（越大越好），用于 Phase4 调 θ
-    def _compute_score(self, diffs, constraint_rates, displacements):
-        # diff 越大越好；违约率与位移强度作为惩罚项
+    def _compute_score(self, diffs, constraint_rates, marginal_deviation):
         diff_sum = float(sum(float(v) for v in diffs.values()))
         vio_pen = float(sum(float(v) for v in constraint_rates.values())) if constraint_rates else 0.0
-        disp_pen = float(np.mean(list(displacements.values()))) if displacements else 0.0
+        dist_pen = float(np.mean(list(marginal_deviation.values()))) if marginal_deviation else 0.0
 
-        # 系数尽量保守（不改变你原 stop 逻辑，只提供一个有用标量）
-        score = diff_sum - 2.0 * vio_pen - 0.5 * disp_pen
+        score = diff_sum - 2.0 * vio_pen - 0.5 * dist_pen
         return round(float(score), 6)
+
+    def _candidate_paths(self):
+        trial_paths = sorted(self.data_dir.glob("aligned_data_trial_*.csv"))
+        if trial_paths:
+            return trial_paths
+        fallback = self.data_dir / "aligned_data.csv"
+        return [fallback] if fallback.exists() else []
+
+    def _json_safe(self, obj):
+        if isinstance(obj, dict):
+            return {str(k): self._json_safe(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [self._json_safe(v) for v in obj]
+        if isinstance(obj, tuple):
+            return [self._json_safe(v) for v in obj]
+        if isinstance(obj, (np.integer,)):
+            return int(obj)
+        if isinstance(obj, (np.floating,)):
+            return float(obj)
+        return obj
+
+    def _metric_improvements(self, baseline, current):
+        diffs = {
+            "alpha": round(current['alpha'] - baseline['alpha'], 6),
+            "beta": round(current['beta'] - baseline['beta'], 6),
+            "shapes": round(current['shapes'] - baseline['shapes'], 6),
+            "trends": round(current['trends'] - baseline['trends'], 6),
+        }
+        diffs["utility"] = round(
+            baseline['mle'] - current['mle'] if self.task_type == 'regression'
+            else current['mle'] - baseline['mle'],
+            6
+        )
+        return diffs
+
+    def _select_best_candidate(self, baseline):
+        candidates = []
+        for idx, path in enumerate(self._candidate_paths()):
+            namespace = f"tabsyn_aligned_trial_{idx}"
+            metrics = self.run_eval_all(str(path), namespace)
+            improvements = self._metric_improvements(baseline, metrics)
+            candidates.append({
+                "trial_id": idx,
+                "path": str(path),
+                "namespace": namespace,
+                "metrics": metrics,
+                "improvements": improvements,
+            })
+
+        if not candidates:
+            raise FileNotFoundError(f"No aligned candidate CSV found in {self.data_dir}")
+
+        metric_keys = ["alpha", "beta", "shapes", "trends", "utility"]
+        for key in metric_keys:
+            vals = [c["improvements"][key] for c in candidates]
+            lo, hi = min(vals), max(vals)
+            for c in candidates:
+                if hi > lo:
+                    norm = (c["improvements"][key] - lo) / (hi - lo)
+                else:
+                    norm = 1.0 if c["improvements"][key] >= 0 else 0.0
+                c.setdefault("normalized_improvements", {})[key] = round(float(norm), 6)
+
+        for c in candidates:
+            c["diagnostic_score"] = round(float(sum(c["normalized_improvements"].values())), 6)
+
+        best = max(candidates, key=lambda x: x["diagnostic_score"])
+        shutil.copyfile(best["path"], self.data_dir / "aligned_data.csv")
+        return best, candidates
 
     async def run_reflexion_loop(self):
         baseline = self.run_eval_all(str(self.data_dir / "tabsyn.csv"), "tabsyn_original")
-        current = self.run_eval_all(str(self.data_dir / "aligned_data.csv"), "tabsyn_aligned")
+        selected, candidate_evaluations = self._select_best_candidate(baseline)
+        current = selected["metrics"]
         
-        # 加载数据进行逻辑审计
-        df_orig = pd.read_csv(self.data_dir / "tabsyn.csv")
+        df_real = pd.read_csv(self.real_data_path)
         df_algn = pd.read_csv(self.data_dir / "aligned_data.csv")
 
-        # 执行硬约束审计
-        print("\n🧪 [Audit] 正在执行全量硬约束检验...")
-        violations_orig = self._audit_hard_constraints(df_orig)
         violations_algn = self._audit_hard_constraints(df_algn)
+        if "error" in violations_algn:
+            raise RuntimeError(f"Constraint audit failed: {violations_algn['error']}")
 
-        # 先计算 diffs（必须在使用之前定义）
         diffs = {
             "alpha": round(current['alpha'] - baseline['alpha'], 4),
             "beta": round(current['beta'] - baseline['beta'], 4),
             "shapes": round(current['shapes'] - baseline['shapes'], 4),
             "trends": round(current['trends'] - baseline['trends'], 4),
         }
-        diffs["mle_imp"] = round(baseline['mle'] - current['mle'] if self.task_type == 'regression' else current['mle'] - baseline['mle'], 4)
+        diffs["utility"] = round(
+            baseline['mle'] - current['mle']
+            if self.task_type == 'regression'
+            else current['mle'] - baseline['mle'],
+            4,
+        )
 
-        # --- 核心修改：增加终端可视化输出 ---
-        print("\n" + "="*80)
-        print(f"📊 [STAR] Final Quality Audit: {self.data_name}")
-        print("="*80)
-        
-        print(f"\n🎯 核心质量指标:")
-        print(f"   α (Alpha Precision): {current['alpha']:.4f} (Baseline: {baseline['alpha']:.4f}, Δ: {diffs['alpha']:+.4f})")
-        print(f"   β (Beta Recall):     {current['beta']:.4f} (Baseline: {baseline['beta']:.4f}, Δ: {diffs['beta']:+.4f})")
-        print(f"   Shapes Score:        {current['shapes']:.4f} (Baseline: {baseline['shapes']:.4f}, Δ: {diffs['shapes']:+.4f})")
-        print(f"   Trends Score:        {current['trends']:.4f} (Baseline: {baseline['trends']:.4f}, Δ: {diffs['trends']:+.4f})")
-        if self.task_type == 'regression':
-            print(f"   MLE (RMSE):          {current['mle']:.4f} (Baseline: {baseline['mle']:.4f}, Improvement: {diffs['mle_imp']:+.4f})")
-        else:
-            print(f"   MLE (Accuracy):      {current['mle']:.4f} (Baseline: {baseline['mle']:.4f}, Improvement: {diffs['mle_imp']:+.4f})")
-        
-        print(f"\n📋 约束满足率对比:")
-        print("-" * 80)
-        print(f"{'Constraint Description':<50} | {'Before':<10} | {'After':<10}")
-        print("-" * 80)
-        for desc, rate_after in violations_algn.items():
-            rate_before = violations_orig.get(desc, 0)
-            status = "✅" if rate_after == 0 else "⚠️"
-            print(f"{status} {desc[:47]:<48} | {rate_before:>9.2%} | {rate_after:>9.2%}")
-        print("="*80 + "\n")
+        marginal_deviation = self._audit_marginal_deviation(df_real, df_algn)
 
-        displacements = self._audit_displacements(df_orig, df_algn)
-
-        # ✅【新增】结构化反馈构造：C_i 违约率、worst_constraints、focus_columns、score、last_theta、iter
         constraints_meta = self._load_constraints_meta()
         constraint_rates, worst_constraints = self._build_constraint_rates_and_worst(
             violations_algn_by_desc=violations_algn,
@@ -292,59 +422,87 @@ class STARPhase6:
             topk=8
         )
         focus_columns = self._build_focus_columns(
-            displacements=displacements,
+            marginal_deviation=marginal_deviation,
             constraints_meta=constraints_meta,
             worst_constraints=worst_constraints,
             topk_disp=10
         )
         last_theta = self._load_last_theta()
         iter_idx = self._get_iter_idx()
-        score = self._compute_score(diffs=diffs, constraint_rates=constraint_rates, displacements=displacements)
+        score = self._compute_score(diffs=diffs, constraint_rates=constraint_rates, marginal_deviation=marginal_deviation)
+        constraint_satisfaction = [
+            {
+                "id": f"C_{i}",
+                "description": constraint.get("desc", f"C_{i}"),
+                "satisfaction_rate": round(
+                    1.0 - float(violations_algn.get(constraint.get("desc", f"C_{i}"), 0.0)),
+                    6,
+                ),
+            }
+            for i, constraint in enumerate(constraints_meta)
+        ]
 
         output_payload = {
-            # ✅ 原有字段：不删减
-            "metrics": {k: round(v, 4) for k, v in current.items()},
+            "metrics": {
+                "alpha": round(float(current["alpha"]), 4),
+                "beta": round(float(current["beta"]), 4),
+                "shapes": round(float(current["shapes"]), 4),
+                "trends": round(float(current["trends"]), 4),
+                "utility": round(float(current["mle"]), 4),
+            },
             "diffs": diffs,
-            "audit_displacements": displacements,
+            "constraint_satisfaction": constraint_satisfaction,
+            "column_marginal_deviation": marginal_deviation,
+            "feedback_signal_F": marginal_deviation,
             "advice": "",
+            "selected_candidate": {
+                "trial_id": selected["trial_id"],
+                "path": selected["path"],
+                "diagnostic_score": selected["diagnostic_score"],
+                "normalized_improvements": selected.get("normalized_improvements", {}),
+                "raw_improvements": selected.get("improvements", {})
+            },
+            "candidate_evaluations": candidate_evaluations,
 
-            # ✅ 新增字段：给 Phase4 用（Optimization-grounded Agent）
             "iter": iter_idx,
             "score": score,
-            "global_deltas": diffs,  # diffs 的别名，Phase4 直接读这个也行
-            "constraint_violation_rates": constraint_rates,  # C_i -> rate_after
-            "column_displacements": displacements,           # audit_displacements 的别名
+            "global_deltas": diffs,
+            "constraint_violation_rates": constraint_rates,
+            "column_distribution_deviation": marginal_deviation,
             "worst_constraints": worst_constraints,
             "focus_columns": focus_columns,
             "last_theta": last_theta
         }
+        output_payload = self._json_safe(output_payload)
 
-        # ✅ 保留你原有停止逻辑（不改行为）
         if all(v >= 0 for v in diffs.values()):
-            print("\n🎉 表现优异：停止反思。")
             with open(self.feedback_path, 'w') as f:
                 json.dump(output_payload, f, indent=4, ensure_ascii=False)
             return True
 
-        print("⚠️ 正在生成硬核反馈信号...")
-        feedback = await self.generate_feedback_f(baseline, current, diffs, displacements)
+        print("[Feedback] Generating")
+        feedback = await self.generate_feedback_f(baseline, current, diffs, marginal_deviation)
         output_payload["advice"] = feedback
         
         with open(self.feedback_path, 'w') as f:
             json.dump(output_payload, f, indent=4, ensure_ascii=False)
             
         with open(self.memory_path, 'a', encoding='utf-8') as f:
-            f.write(f"\n差异: {json.dumps(diffs)}\n位移: {json.dumps(displacements)}\n反馈: {feedback}\n---")
+            f.write(
+                f"\nDeltas: {json.dumps(diffs)}"
+                f"\nDistribution feedback: {json.dumps(marginal_deviation)}"
+                f"\nFeedback: {feedback}\n---"
+            )
             
         return False
 
 async def main():
     import argparse
-    parser = argparse.ArgumentParser(description="STAR Phase 6: Reflexion & Evaluation")
+    parser = argparse.ArgumentParser(description="LCATS Phase 6: Reflexion & Evaluation")
     parser.add_argument('--dataname', type=str, default='abalone', help='Name of the dataset')
     args = parser.parse_args()
 
-    phase6 = STARPhase6(data_name=args.dataname) 
+    phase6 = LCATSPhase6(data_name=args.dataname) 
     await phase6.run_reflexion_loop()
 
 if __name__ == "__main__":

@@ -1,558 +1,43 @@
-# import pandas as pd
-# import json
-# import asyncio
-# import time
-# from pathlib import Path
-
-# # 导入核心消息类
-# from autogen_agentchat.messages import TextMessage
-# from autogen_agentchat.agents import AssistantAgent
-# from autogen_ext.models.openai import OpenAIChatCompletionClient
-
-# # --- 核心配置 ---
-# API_KEY = "[YOUR API KET]"
-# MODEL_NAME = "deepseek/deepseek-v3.2"
-# BASE_URL = "https://openrouter.ai/api/v1"
-
-# class STARPhase1:
-#     def __init__(self, data_name="abalone"):
-#         self.data_name = data_name
-#         self.base_path = Path(f"/root/autodl-tmp/LCATS/data/{data_name}")
-#         self.csv_path = self.base_path / f"{data_name}.csv"
-#         self.info_json_path = self.base_path / "info.json"
-#         self.stats_path = self.base_path / "usage_stats.json" 
-        
-#         self.model_client = OpenAIChatCompletionClient(
-#             model=MODEL_NAME,
-#             api_key=API_KEY,
-#             base_url=BASE_URL,
-#             model_info={
-#                 "vision": False,
-#                 "function_calling": True,
-#                 "json_output": True,
-#                 "family": "unknown"
-#             },
-#             timeout=60.0
-#         )
-#         self.agent = AssistantAgent("KDA_Agent", model_client=self.model_client)
-
-#     async def run(self):
-#         start_time = time.time()
-#         print(f"🚀 [STAR] Phase 1 Discovery with {MODEL_NAME} for {self.data_name}...")
-
-#         if not self.csv_path.exists():
-#             print(f"❌ 找不到 CSV 文件: {self.csv_path}")
-#             return
-
-#         with open(self.info_json_path, 'r') as f:
-#             info_data = json.load(f)
-        
-#         sample_df = pd.read_csv(self.csv_path, nrows=10)
-        
-#         # --- 改进点 1: 润色 Prompt (仅修改 Task 3 的返回格式要求) ---
-#         prompt_content = f"""
-#         Execute a systematic Logic & Structure Audit on the '{self.data_name}' dataset to identify ROBUST, EXECUTABLE hard constraints.
-        
-#         ### 1. INPUT CONTEXT
-#         - Headers: {sample_df.columns.tolist()}
-#         - Numerical Indices: {info_data.get('num_col_idx')}
-#         - Categorical Indices: {info_data.get('cat_col_idx')}
-#         - Data Sample (Top 10 rows):
-#         {sample_df.to_string()}
-
-#         ### 2. CONSTRAINT DISCOVERY TAXONOMY
-#         Scan the headers and sample data to identify the following 7 types of relationships:
-        
-#         1. **Identity Mappings**: Columns that are different representations of the same info (e.g., Text label vs. Numeric ID).
-#         2. **Algebraic Equalities/Sums**: One column being the sum, difference, or product of others (e.g., Total = A + B). **Fallback Strategy**: If headers suggest a "Total" or "Whole", propose BOTH strict equality (A = sum) and robust inequalities (e.g., A >= sum - 1e-9) as separate candidate constraints.
-#         3. **Relational Ordering**: Strict hierarchies between columns (e.g., Max_Val >= Avg_Val >= Min_Val; Start_Date <= End_Date).
-#         4. **Conditional Implication**: If Col_A has value 'X', then Col_B MUST have value 'Y'.
-#         5. **Mutual Exclusivity**: Pairs of columns that cannot both be non-zero (e.g., Gain vs. Loss).
-#         6. **Aggregation Rules**: Groups of columns that must sum to a constant (e.g., One-Hot sets or Probabilities summing to 1.0).
-#         7. **Domain Bounds**: Strict physical limits (e.g., Age must be >= 18) and type guards (e.g., 'Count' must be a non-negative Integer).
-
-#         ### 3. GUIDELINES
-#         - **Header Semantics**: Use column names to infer logic. If names suggest a relationship (e.g., 'Gross' and 'Net'), verify it against the sample. **Semantic Guessing**: Do not hesitate to propose multiple candidate forms (equalities and inequalities) for the same columns; the validation stage will filter out incorrect ones.
-#         - **Precision**: For all mathematical equalities, use `np.isclose(..., rtol=1e-5, atol=1e-8)` in the code.
-#         - **Inclusivity**: Capture both multi-column logic and critical single-column bounds. Do not ignore range constraints if they represent hard physical limits.
-#         - **Boolean Logic (CRITICAL)**: In the 'verify' function, each result MUST be a Boolean Series where **True means VIOLATED** and **False means SATISFIED**. 
-#         - **Summation Fallback**: If a total doesn't exactly equal the sum of its parts, propose a robust inequality (e.g., `df['Total'] >= df['A'] + df['B'] - 1e-9`) instead of dropping the constraint.
-#         - **Integer Type Guard**: Identify columns that MUST be Integers (e.g., Age, Years, Counts). **Rule**: If a column's name implies a count or age, or if 100% of the sample values are integers, you MUST define its type as 'Integer' in metadata and use `res.append(df[col] % 1 != 0)` in verify logic.
-
-#         ### 4. OUTPUT FORMAT (Strict JSON)
-#         Return ONLY a JSON object:
-#         {{
-#           "column_metadata": {{ "col": {{"type": "continuous|categorical|integer", "range": [min, max]}} }},
-#           "constraints": [ 
-#             {{ "desc": "Human readable description", "formula": "Mathematical representation", "type": "mapping|algebraic|logic|bound", "cols": ["col_A", "col_B"] }} 
-#           ],
-#           "validation_code": "import pandas as pd\\nimport numpy as np\\ndef verify(df):\\n    res = []\\n    # Each res.append must result in a Boolean Series where True = VIOLATED.\\n    # Example: res.append(~(df['Total'] >= df['A'] + df['B'] - 1e-9))\\n    return res"
-#         }}
-#         """
-#         msg = TextMessage(content=prompt_content, source="user")
-        
-#         try:
-#             print(f"📡 Requesting OpenRouter...")
-#             response = await self.agent.on_messages([msg], None)
-            
-#             raw_text = response.chat_message.content
-#             print(f"--- RAW RESPONSE START ---\n{raw_text}\n--- RAW RESPONSE END ---") # 新加这一行
-#             clean_json = raw_text.strip().replace("```json", "").replace("```", "")
-#             result = json.loads(clean_json)
-#             print("✅ LLM Discovery successful.")
-
-#             print("🧪 Running validation script on full dataset...")
-#             full_df = pd.read_csv(self.csv_path)
-            
-#             namespace = {"pd": pd, "np": __import__('numpy')}
-#             exec(result['validation_code'], namespace)
-            
-#             # --- 核心修改点：处理返回的 Series 清单并计算总违例数 ---
-#             raw_masks = namespace['verify'](full_df)
-#             violation_results = [m.sum() for m in raw_masks] # 将清单转换为总数进行验证
-            
-#             # --- 改进点 2: 动态过滤并重构脚本 ---
-#             valid_constraints = []
-#             cbg_list = []
-#             kept_indices = []
-
-#             for i, count in enumerate(violation_results):
-#                 violation_rate = count / len(full_df)
-#                 if violation_rate < 0.01:
-#                     cons = result['constraints'][i]
-#                     valid_constraints.append(cons)
-#                     cbg_list.append({"constraint": cons['desc'], "involved_columns": cons['cols']})
-#                     kept_indices.append(i)
-#                     print(f"   ✔️  Kept: {cons['desc']}")
-#                 else:
-#                     print(f"   ❌ Dropped: {result['constraints'][i]['desc']} (Violation rate: {violation_rate:.4f})")
-
-#             # 重构 verify_script.py，仅保留 Kept 的行
-#             final_script = self._reconstruct_script(result['validation_code'], kept_indices)
-
-#             # 5. 持久化存储
-#             duration = time.time() - start_time
-#             tokens = {"in": 0, "out": 0}
-#             if hasattr(response, 'models_usage') and response.models_usage:
-#                 tokens["in"] = response.models_usage.prompt_tokens
-#                 tokens["out"] = response.models_usage.completion_tokens
-
-#             self._save_files(result['column_metadata'], valid_constraints, cbg_list, final_script, duration, tokens)
-            
-#             print(f"\n--- Phase 1 Summary ---")
-#             print(f"Dataset: {self.data_name} | Valid Constraints: {len(valid_constraints)}")
-#             print(f"Results saved to: {self.base_path}")
-
-#         except Exception as e:
-#             print(f"💥 Error in Phase 1: {str(e)}")
-
-#     def _reconstruct_script(self, original_code, kept_indices):
-#         """
-#         解析原始代码，提取 res.append 行，仅保留通过验证的行。
-#         """
-#         lines = original_code.split('\n')
-#         new_lines = []
-#         append_count = 0
-        
-#         for line in lines:
-#             if 'res.append' in line:
-#                 if append_count in kept_indices:
-#                     new_lines.append(line)
-#                 append_count += 1
-#             else:
-#                 new_lines.append(line)
-        
-#         return '\n'.join(new_lines)
-
-#     def _save_files(self, meta, cons, cbg, script, duration, tokens):
-#         with open(self.base_path / "metadata.json", "w") as f: json.dump(meta, f, indent=4)
-#         with open(self.base_path / "constraints.json", "w") as f: json.dump(cons, f, indent=4)
-#         with open(self.base_path / "cbg_list.json", "w") as f: json.dump(cbg, f, indent=4)
-#         with open(self.base_path / "verify_script.py", "w") as f: f.write(script)
-        
-#         stats = {"total_time": 0.0, "total_prompt_tokens": 0, "total_completion_tokens": 0, "phases_completed": []}
-#         if self.stats_path.exists():
-#             try:
-#                 with open(self.stats_path, "r") as f: stats = json.load(f)
-#             except: pass
-        
-#         stats["total_time"] += duration
-#         stats["total_prompt_tokens"] += tokens["in"]
-#         stats["total_completion_tokens"] += tokens["out"]
-#         if "Phase 1" not in stats["phases_completed"]:
-#             stats["phases_completed"].append("Phase 1")
-            
-#         with open(self.stats_path, "w") as f: json.dump(stats, f, indent=4)
-
-# if __name__ == "__main__":
-#     import argparse
-    
-#     # 1. 设置命令行参数解析
-#     parser = argparse.ArgumentParser(description="STAR Phase 1: Constraint Discovery")
-#     parser.add_argument('--dataname', type=str, default='abalone', help='Name of the dataset')
-#     args = parser.parse_args()
-
-#     # 2. 将解析到的 args.dataname 传给类构造函数
-#     kda = STARPhase1(data_name=args.dataname)
-    
-#     # 3. 运行
-#     asyncio.run(kda.run())
-
-# import pandas as pd
-# import numpy as np
-# import json
-# import asyncio
-# import time
-# from pathlib import Path
-# import re
-
-# # 导入核心消息类
-# from autogen_agentchat.messages import TextMessage
-# from autogen_agentchat.agents import AssistantAgent
-# from autogen_ext.models.openai import OpenAIChatCompletionClient
-
-# # --- 核心配置 ---
-# API_KEY = "[YOUR API KET]"
-# MODEL_NAME = "deepseek/deepseek-v3.2"
-# BASE_URL = "https://openrouter.ai/api/v1"
-
-
-# class STARPhase1:
-#     def __init__(self, data_name="abalone"):
-#         self.data_name = data_name
-#         self.base_path = Path(f"/root/autodl-tmp/LCATS/data/{data_name}")
-#         self.csv_path = self.base_path / f"{data_name}.csv"
-#         self.info_json_path = self.base_path / "info.json"
-#         self.stats_path = self.base_path / "usage_stats.json"
-
-#         self.model_client = OpenAIChatCompletionClient(
-#             model=MODEL_NAME,
-#             api_key=API_KEY,
-#             base_url=BASE_URL,
-#             model_info={
-#                 "vision": False,
-#                 "function_calling": True,
-#                 "json_output": True,
-#                 "family": "unknown"
-#             },
-#             timeout=60.0
-#         )
-#         self.agent = AssistantAgent("KDA_Agent", model_client=self.model_client)
-
-#     # ✅【新增】统一将 Unicode 数学符号归一化成 ASCII，避免 Phase5 parser 直接炸
-#     def _replace_unicode_math_symbols(self, s: str) -> str:
-#         if s is None:
-#             return s
-#         s = str(s)
-
-#         uni_map = {
-#             "≤": "<=",
-#             "≥": ">=",
-#             "≠": "!=",
-#             "＝": "=",       # 全角等号
-#             "∧": " AND ",
-#             "∨": " OR ",
-#             "¬": " ~ ",
-#             "∈": " IN ",     # 仅符号替换；语义支持后续再做
-#             "ℤ": " ZINT ",   # 仅符号替换；语义支持后续再做
-#             "≡": " == ",
-#             "，": ",",
-#             "（": "(",
-#             "）": ")",
-#         }
-#         for k, v in uni_map.items():
-#             s = s.replace(k, v)
-
-#         return s
-
-#     # ✅【修复】formula 可以做轻微空白清理，但不要动换行（避免影响 code）
-#     def _normalize_formula_ascii(self, s: str) -> str:
-#         s = self._replace_unicode_math_symbols(s)
-#         if s is None:
-#             return s
-#         # 只压缩空格/Tab，不压缩换行
-#         s = re.sub(r"[ \t]+", " ", s).strip()
-#         return s
-
-#     # ✅【新增】对 LLM 输出做兜底清洗：constraints 里的 formula + validation_code 一起归一化
-#     def _sanitize_llm_output(self, result: dict) -> dict:
-#         if not isinstance(result, dict):
-#             return result
-
-#         # 1) constraints formula 归一化（不会破坏结构）
-#         cons = result.get("constraints", [])
-#         if isinstance(cons, list):
-#             new_cons = []
-#             for c in cons:
-#                 if not isinstance(c, dict):
-#                     continue
-#                 c2 = dict(c)
-#                 if "formula" in c2:
-#                     c2["formula"] = self._normalize_formula_ascii(c2["formula"])
-#                 new_cons.append(c2)
-#             result["constraints"] = new_cons
-
-#         # 2) validation_code：只替换 Unicode 符号，不压扁换行/缩进
-#         if "validation_code" in result and isinstance(result["validation_code"], str):
-#             result["validation_code"] = self._replace_unicode_math_symbols(result["validation_code"])
-
-#         # 3) type 字段统一小写（不改 schema）
-#         meta = result.get("column_metadata", {})
-#         if isinstance(meta, dict):
-#             for col, m in meta.items():
-#                 if isinstance(m, dict) and "type" in m and isinstance(m["type"], str):
-#                     m["type"] = m["type"].lower()
-
-#         return result
-
-#     # ✅【新增】从 full_df 修正 metadata 的 range（以及可选的 integer 类型）
-#     def _refine_metadata_with_full_data(self, full_df: pd.DataFrame, llm_meta: dict):
-#         """
-#         目标：
-#         - 对所有数值列，用 full_df 的全量 min/max 覆盖 llm_meta[col]["range"]
-#         - 如果某列在 full_df 上全部为整数值（允许 1.0 这种浮点表现），且不是 categorical，则把 type 纠正为 'integer'
-#         - 非数值列保持原样（不改变 schema，避免影响后续）
-#         """
-#         refined = dict(llm_meta) if isinstance(llm_meta, dict) else {}
-
-#         for col in full_df.columns:
-#             meta = refined.get(col, {})
-#             m_type = str(meta.get("type", "")).lower()
-
-#             s = full_df[col]
-#             if pd.api.types.is_numeric_dtype(s):
-#                 s2 = s.dropna()
-#                 if not s2.empty:
-#                     mn = float(np.min(s2.values))
-#                     mx = float(np.max(s2.values))
-#                     meta["range"] = [mn, mx]
-
-#                     # 保守型整数识别：全量数据均为整数值 -> integer
-#                     if m_type != "categorical":
-#                         is_all_int = np.all(np.isclose(s2.values, np.round(s2.values), rtol=0.0, atol=1e-9))
-#                         if is_all_int:
-#                             meta["type"] = "integer"
-
-#             refined[col] = meta if isinstance(meta, dict) else {"type": "continuous"}
-
-#         return refined
-
-#     async def run(self):
-#         start_time = time.time()
-#         print(f"🚀 [STAR] Phase 1 Discovery with {MODEL_NAME} for {self.data_name}...")
-
-#         if not self.csv_path.exists():
-#             print(f"❌ 找不到 CSV 文件: {self.csv_path}")
-#             return
-
-#         with open(self.info_json_path, 'r') as f:
-#             info_data = json.load(f)
-
-#         sample_df = pd.read_csv(self.csv_path, nrows=10)
-
-#         # ✅【修改】Prompt 加一条“ASCII-only formula”硬约束（其余不动）
-#         prompt_content = f"""
-#         Execute a systematic Logic & Structure Audit on the '{self.data_name}' dataset to identify ROBUST, EXECUTABLE hard constraints.
-
-#         ### 1. INPUT CONTEXT
-#         - Headers: {sample_df.columns.tolist()}
-#         - Numerical Indices: {info_data.get('num_col_idx')}
-#         - Categorical Indices: {info_data.get('cat_col_idx')}
-#         - Data Sample (Top 10 rows):
-#         {sample_df.to_string()}
-
-#         ### 2. CONSTRAINT DISCOVERY TAXONOMY
-#         Scan the headers and sample data to identify the following 7 types of relationships:
-
-#         1. **Identity Mappings**: Columns that are different representations of the same info (e.g., Text label vs. Numeric ID).
-#         2. **Algebraic Equalities/Sums**: One column being the sum, difference, or product of others (e.g., Total = A + B). **Fallback Strategy**: If headers suggest a "Total" or "Whole", propose BOTH strict equality (A = sum) and robust inequalities (e.g., A >= sum - 1e-9) as separate candidate constraints.
-#         3. **Relational Ordering**: Strict hierarchies between columns (e.g., Max_Val >= Avg_Val >= Min_Val; Start_Date <= End_Date).
-#         4. **Conditional Implication**: If Col_A has value 'X', then Col_B MUST have value 'Y'.
-#         5. **Mutual Exclusivity**: Pairs of columns that cannot both be non-zero (e.g., Gain vs. Loss).
-#         6. **Aggregation Rules**: Groups of columns that must sum to a constant (e.g., One-Hot sets or Probabilities summing to 1.0).
-#         7. **Domain Bounds**: Strict physical limits (e.g., Age must be >= 18) and type guards (e.g., 'Count' must be a non-negative Integer).
-
-#         ### 3. GUIDELINES
-#         - **Header Semantics**: Use column names to infer logic. If names suggest a relationship (e.g., 'Gross' and 'Net'), verify it against the sample. **Semantic Guessing**: Do not hesitate to propose multiple candidate forms (equalities and inequalities) for the same columns; the validation stage will filter out incorrect ones.
-#         - **Precision**: For all mathematical equalities, use `np.isclose(..., rtol=1e-5, atol=1e-8)` in the code.
-#         - **Inclusivity**: Capture both multi-column logic and critical single-column bounds. Do not ignore range constraints if they represent hard physical limits.
-#         - **Boolean Logic (CRITICAL)**: In the 'verify' function, each result MUST be a Boolean Series where **True means VIOLATED** and **False means SATISFIED**.
-#         - **Summation Fallback**: If a total doesn't exactly equal the sum of its parts, propose a robust inequality (e.g., `df['Total'] >= df['A'] + df['B'] - 1e-9`) instead of dropping the constraint.
-#         - **Integer Type Guard**: Identify columns that MUST be Integers (e.g., Age, Years, Counts). **Rule**: If a column's name implies a count or age, or if 100% of the sample values are integers, you MUST define its type as 'Integer' in metadata and use `res.append(df[col] % 1 != 0)` in verify logic.
-#         - ✅ **ASCII-ONLY FORMULA (CRITICAL)**: In `constraints[*].formula`, you MUST use ONLY ASCII operators valid in Python:
-#           use <= >= == != + - * / and boolean operators & | ~ .
-#           DO NOT use Unicode math symbols like ≤ ≥ ∈ ∧ ∨ ℤ ≡, and DO NOT use LaTeX.
-
-#         ### 4. OUTPUT FORMAT (Strict JSON)
-#         Return ONLY a JSON object:
-#         {{
-#           "column_metadata": {{ "col": {{"type": "continuous|categorical|integer", "range": [min, max]}} }},
-#           "constraints": [
-#             {{ "desc": "Human readable description", "formula": "Mathematical representation", "type": "mapping|algebraic|logic|bound", "cols": ["col_A", "col_B"] }}
-#           ],
-#           "validation_code": "import pandas as pd\\nimport numpy as np\\ndef verify(df):\\n    res = []\\n    # Each res.append must result in a Boolean Series where True = VIOLATED.\\n    # Example: res.append(~(df['Total'] >= df['A'] + df['B'] - 1e-9))\\n    return res"
-#         }}
-#         """
-#         msg = TextMessage(content=prompt_content, source="user")
-
-#         try:
-#             print(f"📡 Requesting OpenRouter...")
-#             response = await self.agent.on_messages([msg], None)
-
-#             raw_text = response.chat_message.content
-#             print(f"--- RAW RESPONSE START ---\n{raw_text}\n--- RAW RESPONSE END ---")
-
-#             clean_json = raw_text.strip().replace("```json", "").replace("```", "")
-
-#             # ✅【新增】鲁棒性：若 LLM 在 JSON 外多说话，提取第一个 {...}
-#             m = re.search(r"\{.*\}", clean_json, flags=re.DOTALL)
-#             if m:
-#                 clean_json = m.group(0)
-
-#             result = json.loads(clean_json)
-
-#             # ✅【新增】兜底清洗：把 Unicode 符号转成 ASCII
-#             result = self._sanitize_llm_output(result)
-
-#             print("✅ LLM Discovery successful.")
-
-#             print("🧪 Running validation script on full dataset...")
-#             full_df = pd.read_csv(self.csv_path)
-
-#             # ✅【已有】在 full_df 上修正 metadata 的 range（以及可选 integer 类型）
-#             refined_metadata = self._refine_metadata_with_full_data(full_df, result.get("column_metadata", {}))
-
-#             namespace = {"pd": pd, "np": __import__('numpy')}
-#             exec(result['validation_code'], namespace)
-
-#             raw_masks = namespace['verify'](full_df)
-
-#             # ✅【已有】鲁棒性：constraints 数量与 masks 数量可能不一致，需对齐
-#             cons_list = result.get("constraints", [])
-#             if not isinstance(raw_masks, list):
-#                 raise ValueError("verify(df) must return a list of boolean Series.")
-
-#             if len(raw_masks) != len(cons_list):
-#                 print(f"⚠️ 警告：verify 返回的规则数({len(raw_masks)}) 与 constraints 数({len(cons_list)}) 不一致，将按最小长度对齐。")
-#             L = min(len(raw_masks), len(cons_list))
-#             raw_masks = raw_masks[:L]
-#             cons_list = cons_list[:L]
-
-#             violation_results = [int(m.sum()) for m in raw_masks]
-
-#             valid_constraints = []
-#             cbg_list = []
-#             kept_indices = []
-
-#             for i, count in enumerate(violation_results):
-#                 violation_rate = count / len(full_df)
-#                 if violation_rate < 0.01:
-#                     cons = cons_list[i]
-#                     valid_constraints.append(cons)
-#                     cbg_list.append({"constraint": cons.get('desc', ''), "involved_columns": cons.get('cols', [])})
-#                     kept_indices.append(i)
-#                     print(f"   ✔️  Kept: {cons.get('desc', '')}")
-#                 else:
-#                     print(f"   ❌ Dropped: {cons_list[i].get('desc', '')} (Violation rate: {violation_rate:.4f})")
-
-#             final_script = self._reconstruct_script(result['validation_code'], kept_indices)
-
-#             duration = time.time() - start_time
-#             tokens = {"in": 0, "out": 0}
-#             if hasattr(response, 'models_usage') and response.models_usage:
-#                 tokens["in"] = response.models_usage.prompt_tokens
-#                 tokens["out"] = response.models_usage.completion_tokens
-
-#             # ✅ metadata 用 refined_metadata；constraints 用 valid_constraints（已 sanitize）
-#             self._save_files(refined_metadata, valid_constraints, cbg_list, final_script, duration, tokens)
-
-#             print(f"\n--- Phase 1 Summary ---")
-#             print(f"Dataset: {self.data_name} | Valid Constraints: {len(valid_constraints)}")
-#             print(f"Results saved to: {self.base_path}")
-
-#         except Exception as e:
-#             print(f"💥 Error in Phase 1: {str(e)}")
-
-#     def _reconstruct_script(self, original_code, kept_indices):
-#         lines = original_code.split('\n')
-#         new_lines = []
-#         append_count = 0
-
-#         for line in lines:
-#             if 'res.append' in line:
-#                 if append_count in kept_indices:
-#                     new_lines.append(line)
-#                 append_count += 1
-#             else:
-#                 new_lines.append(line)
-
-#         return '\n'.join(new_lines)
-
-#     def _save_files(self, meta, cons, cbg, script, duration, tokens):
-#         with open(self.base_path / "metadata.json", "w") as f:
-#             json.dump(meta, f, indent=4)
-
-#         with open(self.base_path / "constraints.json", "w") as f:
-#             json.dump(cons, f, indent=4)
-
-#         with open(self.base_path / "cbg_list.json", "w") as f:
-#             json.dump(cbg, f, indent=4)
-
-#         with open(self.base_path / "verify_script.py", "w") as f:
-#             f.write(script)
-
-#         stats = {"total_time": 0.0, "total_prompt_tokens": 0, "total_completion_tokens": 0, "phases_completed": []}
-#         if self.stats_path.exists():
-#             try:
-#                 with open(self.stats_path, "r") as f:
-#                     stats = json.load(f)
-#             except:
-#                 pass
-
-#         stats["total_time"] += duration
-#         stats["total_prompt_tokens"] += tokens["in"]
-#         stats["total_completion_tokens"] += tokens["out"]
-#         if "Phase 1" not in stats["phases_completed"]:
-#             stats["phases_completed"].append("Phase 1")
-
-#         with open(self.stats_path, "w") as f:
-#             json.dump(stats, f, indent=4)
-
-
-# if __name__ == "__main__":
-#     import argparse
-
-#     parser = argparse.ArgumentParser(description="STAR Phase 1: Constraint Discovery")
-#     parser.add_argument('--dataname', type=str, default='abalone', help='Name of the dataset')
-#     args = parser.parse_args()
-
-#     kda = STARPhase1(data_name=args.dataname)
-#     asyncio.run(kda.run())
-
-
 import pandas as pd
 import numpy as np
+import ast
 import json
 import asyncio
+import os
 import time
 from pathlib import Path
 import re
 
-# 导入核心消息类
+# Agent message types
 from autogen_agentchat.messages import TextMessage
 from autogen_agentchat.agents import AssistantAgent
 from autogen_ext.models.openai import OpenAIChatCompletionClient
 
-# --- 核心配置 ---
-API_KEY = "[YOUR API KET]"
-MODEL_NAME = "deepseek/deepseek-v3.2"
-BASE_URL = "https://openrouter.ai/api/v1"
+# Model configuration
+API_KEY = os.getenv("OPENROUTER_API_KEY")
+MODEL_NAME = os.getenv("LCATS_LLM_MODEL", "deepseek/deepseek-v3.2")
+BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+MAX_DISCOVERY_ROUNDS = 3
 
 
-class STARPhase1:
+class LCATSPhase1:
     def __init__(self, data_name="abalone"):
+        if not API_KEY:
+            raise RuntimeError(
+                "OPENROUTER_API_KEY is not set."
+            )
         self.data_name = data_name
-        self.base_path = Path(f"/root/autodl-tmp/LCATS/data/{data_name}")
+        script_dir = Path(__file__).resolve().parent
+        auto_root = script_dir
+        if (
+            not (script_dir / "data" / data_name).exists()
+            and (script_dir.parent / "data" / data_name).exists()
+        ):
+            auto_root = script_dir.parent
+        project_root = Path(
+            os.environ.get("LCATS_ROOT", auto_root)
+        ).expanduser().resolve()
+        self.base_path = project_root / "data" / data_name
         self.csv_path = self.base_path / f"{data_name}.csv"
         self.info_json_path = self.base_path / "info.json"
         self.stats_path = self.base_path / "usage_stats.json"
@@ -565,13 +50,13 @@ class STARPhase1:
                 "vision": False,
                 "function_calling": True,
                 "json_output": True,
+                "structured_output": True,
                 "family": "unknown"
             },
             timeout=60.0
         )
         self.agent = AssistantAgent("KDA_Agent", model_client=self.model_client)
 
-    # ✅ 统一将 Unicode 数学符号归一化成 ASCII（避免 Phase5 parser 直接炸）
     def _replace_unicode_math_symbols(self, s: str) -> str:
         if s is None:
             return s
@@ -581,12 +66,12 @@ class STARPhase1:
             "≤": "<=",
             "≥": ">=",
             "≠": "!=",
-            "＝": "=",       # 全角等号
+            "＝": "=",       # Full-width equals sign
             "∧": " AND ",
             "∨": " OR ",
             "¬": " ~ ",
-            "∈": " IN ",     # 仅符号替换；语义支持后续再做
-            "ℤ": " ZINT ",   # 仅符号替换；语义支持后续再做
+            "∈": " IN ",     # Symbol normalization only
+            "ℤ": " ZINT ",   # Symbol normalization only
             "≡": " == ",
             "，": ",",
             "（": "(",
@@ -597,7 +82,6 @@ class STARPhase1:
 
         return s
 
-    # ✅ formula 做轻微空白清理，但不要动换行（避免影响 code）
     def _normalize_formula_ascii(self, s: str) -> str:
         s = self._replace_unicode_math_symbols(s)
         if s is None:
@@ -605,7 +89,77 @@ class STARPhase1:
         s = re.sub(r"[ \t]+", " ", s).strip()
         return s
 
-    # ✅ 对 LLM 输出做兜底清洗：constraints 里的 formula + validation_code 一起归一化
+    def _canonicalize_formula(self, formula: str) -> str:
+        """Rewrite only unambiguous LLM deviations into the LCATS DSL."""
+        formula = self._normalize_formula_ascii(formula)
+        if not formula:
+            raise ValueError("empty formula")
+
+        try:
+            node = ast.parse(formula, mode="eval").body
+        except SyntaxError as exc:
+            raise ValueError(f"invalid syntax: {exc.msg}") from exc
+
+        # C["x"] == v1 or C["x"] == v2 -> isin(C["x"], [v1, v2])
+        if isinstance(node, ast.BoolOp):
+            if not isinstance(node.op, ast.Or):
+                raise ValueError("native 'and' is unsupported")
+            subject = None
+            values = []
+            for term in node.values:
+                if (
+                    not isinstance(term, ast.Compare)
+                    or len(term.ops) != 1
+                    or not isinstance(term.ops[0], ast.Eq)
+                    or len(term.comparators) != 1
+                    or not isinstance(term.comparators[0], ast.Constant)
+                ):
+                    raise ValueError(
+                        "native 'or' is only accepted for same-column equality membership"
+                    )
+                if subject is None:
+                    subject = term.left
+                elif ast.dump(subject, include_attributes=False) != ast.dump(
+                    term.left, include_attributes=False
+                ):
+                    raise ValueError(
+                        "native 'or' must compare the same column in every branch"
+                    )
+                values.append(term.comparators[0])
+            node = ast.Call(
+                func=ast.Name(id="isin", ctx=ast.Load()),
+                args=[subject, ast.List(elts=values, ctx=ast.Load())],
+                keywords=[],
+            )
+
+        # C["x"] == int(C["x"]) -> is_integer(C["x"])
+        if (
+            isinstance(node, ast.Compare)
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], ast.Eq)
+            and len(node.comparators) == 1
+        ):
+            left = node.left
+            right = node.comparators[0]
+            if (
+                isinstance(right, ast.Call)
+                and isinstance(right.func, ast.Name)
+                and right.func.id == "int"
+                and len(right.args) == 1
+                and not right.keywords
+                and ast.dump(left, include_attributes=False)
+                == ast.dump(right.args[0], include_attributes=False)
+            ):
+                node = ast.Call(
+                    func=ast.Name(id="is_integer", ctx=ast.Load()),
+                    args=[left],
+                    keywords=[],
+                )
+
+        return self._normalize_formula_ascii(
+            ast.unparse(ast.fix_missing_locations(node))
+        )
+
     def _sanitize_llm_output_constraints(self, result: dict) -> dict:
         if not isinstance(result, dict):
             return result
@@ -618,8 +172,11 @@ class STARPhase1:
                     continue
                 c2 = dict(c)
                 if "formula" in c2:
-                    c2["formula"] = self._normalize_formula_ascii(c2["formula"])
-                # type 字段统一小写
+                    try:
+                        c2["formula"] = self._canonicalize_formula(c2["formula"])
+                    except ValueError as exc:
+                        c2["formula"] = self._normalize_formula_ascii(c2["formula"])
+                        c2["_formula_error"] = str(exc)
                 if "type" in c2 and isinstance(c2["type"], str):
                     c2["type"] = c2["type"].lower().strip()
                 new_cons.append(c2)
@@ -640,7 +197,6 @@ class STARPhase1:
             result["validation_code"] = self._replace_unicode_math_symbols(result["validation_code"])
         return result
 
-    # ✅ 从 full_df 修正 metadata 的 range（以及可选的 integer 类型）
     def _refine_metadata_with_full_data(self, full_df: pd.DataFrame, llm_meta: dict):
         refined = dict(llm_meta) if isinstance(llm_meta, dict) else {}
 
@@ -659,7 +215,6 @@ class STARPhase1:
                     mx = float(np.max(s2.values))
                     meta["range"] = [mn, mx]
 
-                    # 保守型整数识别：全量数据均为整数值 -> integer
                     if m_type != "categorical":
                         is_all_int = np.all(np.isclose(s2.values, np.round(s2.values), rtol=0.0, atol=1e-9))
                         if is_all_int:
@@ -671,15 +226,42 @@ class STARPhase1:
 
         return refined
 
-    # ✅ 解析 JSON：提取第一个 {...} 块
-    def _extract_first_json_obj(self, text: str) -> str:
-        if not isinstance(text, str):
-            return text
-        t = text.strip().replace("```json", "").replace("```", "")
-        m = re.search(r"\{.*\}", t, flags=re.DOTALL)
-        return m.group(0) if m else t
+    def _extract_constraint_result(self, text: str) -> dict:
+        """
+        Recover the last complete constraint JSON object from an LLM response.
 
-    # ✅ CID 精准重构 verify_script：只保留 keep 的 CID 行
+        Models sometimes emit an invalid draft and then a corrected JSON block.
+        A greedy ``{.*}`` regex merges both blocks and makes valid corrections
+        unparseable, so scan every object start with JSONDecoder instead.
+        """
+        if not isinstance(text, str):
+            raise ValueError("LLM response is not text")
+
+        decoder = json.JSONDecoder()
+        candidates = []
+        for start, char in enumerate(text):
+            if char != "{":
+                continue
+            try:
+                obj, end = decoder.raw_decode(text[start:])
+            except json.JSONDecodeError:
+                continue
+            if (
+                isinstance(obj, dict)
+                and isinstance(obj.get("constraints"), list)
+                and (
+                    "column_metadata" not in obj
+                    or isinstance(obj.get("column_metadata"), dict)
+                )
+            ):
+                candidates.append((start + end, obj))
+
+        if not candidates:
+            raise ValueError(
+                "LLM response contains no complete JSON object with a constraints list"
+            )
+        return max(candidates, key=lambda item: item[0])[1]
+
     def _reconstruct_script_by_cid(self, original_code: str, kept_cids: set):
         lines = original_code.splitlines()
         new_lines = []
@@ -693,14 +275,263 @@ class STARPhase1:
                     if cid in kept_cids:
                         new_lines.append(line)
                 else:
-                    # 没 CID 的 res.append 行：默认丢弃（避免 mismatch）
                     continue
             else:
                 new_lines.append(line)
 
         return "\n".join(new_lines) + "\n"
 
-    # ✅ 统计更新（沿用你原逻辑）
+    def _build_validation_script(self, constraints):
+        """
+        Build verify_script.py locally from structured constraints.
+
+        Contract used by downstream phases:
+        - constraints[*].formula is a VALIDITY predicate, not a violation mask.
+        - verify(df) returns list[pd.Series], where True means VIOLATED.
+        - Each res.append line keeps CID=<id> so Phase 1 can filter exactly.
+        """
+        safe_constraints = []
+        for i, c in enumerate(constraints):
+            c2 = dict(c)
+            c2["id"] = int(c2.get("id", i))
+            c2["formula"] = self._normalize_formula_ascii(c2.get("formula", ""))
+            c2["polarity"] = "valid"
+            safe_constraints.append(c2)
+
+        constraints_literal = json.dumps(safe_constraints, ensure_ascii=False, indent=4)
+        body = []
+        for c in safe_constraints:
+            formula = json.dumps(c["formula"], ensure_ascii=False)
+            cid = int(c["id"])
+            body.append(f"    res.append(pd.Series(~_eval_valid({formula}, df), index=df.index))  # CID={cid}")
+
+        return (
+            f"""import ast
+import pandas as pd
+import numpy as np
+
+CONSTRAINTS = {constraints_literal}
+
+class _ColumnAccessor:
+    def __init__(self, df):
+        self._df = df
+
+    def __getitem__(self, key):
+        return self._df[key]
+
+def isclose(left, right, rtol=1e-5, atol=1e-8):
+    idx = getattr(left, "index", getattr(right, "index", None))
+    return pd.Series(np.isclose(left, right, rtol=rtol, atol=atol), index=idx)
+
+def isin(series, values):
+    return series.isin(values)
+
+def is_integer(series):
+    numeric = pd.to_numeric(series, errors="coerce")
+    return pd.Series(np.isclose(numeric, np.round(numeric), rtol=0.0, atol=1e-9), index=series.index)
+
+def not_both_positive(left, right):
+    return (left <= 0) | (right <= 0)
+
+def implies(antecedent, consequent):
+    return (~antecedent.astype(bool)) | consequent.astype(bool)
+
+def _validate_ast(node):
+    allowed_nodes = (
+        ast.Expression, ast.BinOp, ast.UnaryOp, ast.Compare,
+        ast.Name, ast.Load, ast.Constant, ast.List, ast.Tuple, ast.Subscript,
+        ast.Attribute, ast.Call, ast.keyword,
+        ast.BitAnd, ast.BitOr, ast.Invert,
+        ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod, ast.USub,
+        ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+    )
+    allowed_calls = {{"isclose", "isin", "is_integer", "not_both_positive", "implies"}}
+    for child in ast.walk(node):
+        if not isinstance(child, allowed_nodes):
+            raise ValueError(f"Unsupported syntax in constraint formula: {{type(child).__name__}}")
+        if isinstance(child, ast.Call):
+            if isinstance(child.func, ast.Name):
+                if child.func.id not in allowed_calls:
+                    raise ValueError(f"Unsupported function call: {{child.func.id}}")
+            elif isinstance(child.func, ast.Attribute):
+                if child.func.attr != "isin":
+                    raise ValueError(f"Unsupported method call: {{child.func.attr}}")
+            else:
+                raise ValueError("Unsupported call target in constraint formula")
+
+def _as_bool_series(value, index):
+    if isinstance(value, pd.Series):
+        out = value.reindex(index)
+    elif isinstance(value, np.ndarray):
+        out = pd.Series(value, index=index)
+    else:
+        out = pd.Series(bool(value), index=index)
+    if out.isna().any():
+        out = out.fillna(False)
+    return out.astype(bool)
+
+def _eval_valid(formula, df):
+    env = {{
+        "C": _ColumnAccessor(df),
+        "np": np,
+        "pd": pd,
+        "isclose": isclose,
+        "isin": isin,
+        "is_integer": is_integer,
+        "not_both_positive": not_both_positive,
+        "implies": implies,
+    }}
+    for col in df.columns:
+        if isinstance(col, str) and col.isidentifier() and col not in env:
+            env[col] = df[col]
+    tree = ast.parse(str(formula), mode="eval")
+    _validate_ast(tree)
+    value = eval(compile(tree, "<constraint>", "eval"), {{"__builtins__": {{}}}}, env)
+    return _as_bool_series(value, df.index)
+
+def verify(df):
+    res = []
+{chr(10).join(body)}
+    return res
+"""
+        )
+
+    def _constraint_key(self, c):
+        cols = tuple(sorted(c.get("cols", []) or []))
+        formula = self._normalize_formula_ascii(c.get("formula", ""))
+        return (formula, cols, str(c.get("type", "")).lower())
+
+    def _build_discovery_prompt(self, sample_df, info_data, verified_constraints, rejected_constraints, round_idx):
+        verified_summary = [
+            {"desc": c.get("desc", ""), "formula": c.get("formula", ""), "type": c.get("type", ""), "cols": c.get("cols", [])}
+            for c in verified_constraints[-20:]
+        ]
+        rejected_summary = [
+            {"desc": c.get("desc", ""), "formula": c.get("formula", ""), "reason": c.get("reason", "")}
+            for c in rejected_constraints[-20:]
+        ]
+        return f"""
+        Execute round {round_idx + 1}/{MAX_DISCOVERY_ROUNDS} of the LCATS Analysis Module for the '{self.data_name}' dataset.
+        Discover candidate deterministic integrity constraints following ONLY the primitive templates in Table 1.
+
+        ### 1. INPUT CONTEXT
+        - Headers: {sample_df.columns.tolist()}
+        - Numerical Indices: {info_data.get('num_col_idx')}
+        - Categorical Indices: {info_data.get('cat_col_idx')}
+        - Data Sample:
+        {sample_df.to_string()}
+
+        ### 2. ALREADY VERIFIED CONSTRAINTS
+        Do not repeat these constraints or trivial rewrites of them:
+        {json.dumps(verified_summary, ensure_ascii=False, indent=2)}
+
+        ### 3. PREVIOUSLY REJECTED CANDIDATES
+        Do not repeat these failed candidates:
+        {json.dumps(rejected_summary, ensure_ascii=False, indent=2)}
+
+        ### 4. ALLOWED LCATS TABLE-1 PRIMITIVES AND FORMULA TEMPLATES
+        You MUST output every constraint as one of these templates. Do not invent other syntax.
+
+        1. identity_mapping:
+           Formula: `C["A"] == C["B"]`
+           Use only for equivalent representations of the same value.
+
+        2. algebraic:
+           Formula: `isclose(C["Total"], C["A"] + C["B"])`
+           Or a linear valid inequality such as `C["Total"] >= C["A"] + C["B"] - 1e-9`.
+           Only linear expressions are allowed.
+
+        3. order:
+           Formula: `C["A"] <= C["B"]` or `C["A"] >= C["B"]`.
+
+        4. conditional:
+           Formula: `implies(C["trigger_col"] == "trigger_value", C["target_col"] == "required_value")`
+           Also allowed: numeric consequent such as `implies(C["status"] == "paid", C["balance"] == 0)`.
+           Antecedent must be one atomic comparison.
+           Consequent must be one atomic comparison or `isclose(...)`.
+
+        5. exclusive:
+           Formula: `not_both_positive(C["gain"], C["loss"])`.
+           Use only for non-negative numeric columns where simultaneous positive values are impossible.
+
+        6. aggregation:
+           Formula: `isclose(C["A"] + C["B"] + C["C"], 1.0)` or another linear sum equality.
+
+        7. domain_bound:
+           Formula: `C["age"] >= 18`, `C["age"] <= 120`, `isin(C["region"], ["north", "south"])`, or `is_integer(C["count"])`.
+
+        ### 5. HARD OUTPUT RULES
+        - `formula` MUST be a VALID condition, not a violation condition.
+        - Reference columns exactly as `C["exact_column_name"]`.
+        - Use only ASCII Python syntax and the helper functions listed above.
+        - NEVER use Python `or`, `and`, `int(...)`, or `float(...)`.
+          Wrong: `C["sex"] == "male" or C["sex"] == "female"`.
+          Correct: `isin(C["sex"], ["male", "female"])`.
+          Wrong: `C["count"] == int(C["count"])`.
+          Correct: `is_integer(C["count"])`.
+        - Do not use chained comparisons, commas to join constraints, arbitrary Python methods, `.astype`, `.isin`, `in`, lambdas, loops, regex, or natural language formulas.
+        - Split lower and upper bounds into separate constraints.
+        - Prefer a small set of high-confidence candidates. The full real-data validation stage will keep only r_i = 0 constraints.
+        - If no new high-confidence candidate remains, return `"constraints": []`.
+
+        ### 6. STRICT JSON OUTPUT
+        Return ONLY ONE final JSON object. Do not use Markdown fences, prose,
+        drafts, self-corrections, or a second JSON object. If you revise an
+        answer internally, emit only the corrected final object:
+        {{
+          "column_metadata": {{ "col": {{"type": "continuous|categorical|integer", "range": [min, max]}} }},
+          "constraints": [
+            {{
+              "id": 0,
+              "desc": "Human readable description",
+              "formula": "one allowed valid-condition formula",
+              "polarity": "valid",
+              "type": "identity_mapping|algebraic|order|conditional|exclusive|aggregation|domain_bound|integer|domain",
+              "cols": ["col_A", "col_B"]
+            }}
+          ]
+        }}
+        """
+
+    def _validate_candidate_constraints(self, full_df, constraints):
+        kept = []
+        rejected = []
+        for c in constraints:
+            try:
+                if c.get("_formula_error"):
+                    raise ValueError(c["_formula_error"])
+
+                validation_code = self._build_validation_script([c])
+                namespace = {"pd": pd, "np": np}
+                exec(validation_code, namespace)
+                if "verify" not in namespace or not callable(namespace["verify"]):
+                    raise ValueError("generated validator does not define verify(df)")
+
+                raw_masks = namespace["verify"](full_df)
+                if not isinstance(raw_masks, list) or len(raw_masks) != 1:
+                    raise ValueError("generated validator returned an invalid mask list")
+                mask = raw_masks[0]
+                if not isinstance(mask, pd.Series):
+                    raise ValueError("validator output is not a pandas Series")
+                if len(mask) != len(full_df):
+                    raise ValueError("validator output has the wrong row count")
+                if mask.isna().any():
+                    raise ValueError("validator output contains NaN")
+            except Exception as exc:
+                c2 = {k: v for k, v in c.items() if k != "_formula_error"}
+                c2["reason"] = f"encoding_error={type(exc).__name__}: {exc}"
+                rejected.append(c2)
+                continue
+
+            count = int(mask.astype(bool).sum())
+            if count == 0:
+                kept.append({k: v for k, v in c.items() if k != "_formula_error"})
+            else:
+                c2 = {k: v for k, v in c.items() if k != "_formula_error"}
+                c2["reason"] = f"violation_rate={count / len(full_df):.6f}"
+                rejected.append(c2)
+        return kept, rejected
+
     def _update_stats(self, duration, tokens):
         stats = {"total_time": 0.0, "total_prompt_tokens": 0, "total_completion_tokens": 0, "phases_completed": []}
         if self.stats_path.exists():
@@ -721,152 +552,107 @@ class STARPhase1:
 
     async def run(self):
         start_time = time.time()
-        print(f"🚀 [STAR] Phase 1 Discovery with {MODEL_NAME} for {self.data_name}...")
+        print(f"[Phase 1] Discovery: {self.data_name}")
 
         if not self.csv_path.exists():
-            print(f"❌ 找不到 CSV 文件: {self.csv_path}")
-            return
+            raise FileNotFoundError(
+                f"Dataset CSV not found: {self.csv_path}. "
+                "Set LCATS_ROOT to the project root containing data/<dataname>/."
+            )
 
         with open(self.info_json_path, 'r') as f:
             info_data = json.load(f)
 
-        sample_df = pd.read_csv(self.csv_path, nrows=10)
-
-        # ============================================================
-        # 1) LLM Call #1: Discover metadata + atomic constraints (NO code)
-        #    ✅ 尽量保持你原 prompt 不动，只最小化修改输出格式 & atomic 规则 & id
-        # ============================================================
-        prompt_constraints = "[YOUR PROMPT]"
-
-        print("📡 [Call #1] Requesting constraints...")
-        msg1 = TextMessage(content=prompt_constraints, source="user")
-        resp1 = await self.agent.on_messages([msg1], None)
-        raw1 = resp1.chat_message.content
-        print(f"--- RAW RESPONSE (Call #1) START ---\n{raw1}\n--- RAW RESPONSE (Call #1) END ---")
-
-        json1 = self._extract_first_json_obj(raw1)
-        result1 = json.loads(json1)
-        result1 = self._sanitize_llm_output_constraints(result1)
-
-        llm_meta = result1.get("column_metadata", {})
-        cons_list = result1.get("constraints", [])
-        if not isinstance(cons_list, list) or not cons_list:
-            raise ValueError("LLM did not return a valid non-empty constraints list.")
-
-        # 强制：每条 constraint 必须有 id（否则补齐）
-        for i, c in enumerate(cons_list):
-            if not isinstance(c, dict):
-                raise ValueError("constraints[*] must be dict.")
-            if "id" not in c:
-                c["id"] = i
-            # 归一化 formula
-            if "formula" in c:
-                c["formula"] = self._normalize_formula_ascii(c["formula"])
-
-        # ============================================================
-        # 2) LLM Call #2: Generate verify code from given constraints (with CID)
-        # ============================================================
-        # 只提供 constraints（含 id/cols/formula），让它严格一对一生成 res.append，并写 CID 注释
-        prompt_verify = "[YOUR PROMPT]"
-
-        print("📡 [Call #2] Requesting verify script...")
-        msg2 = TextMessage(content=prompt_verify, source="user")
-        resp2 = await self.agent.on_messages([msg2], None)
-        raw2 = resp2.chat_message.content
-        print(f"--- RAW RESPONSE (Call #2) START ---\n{raw2}\n--- RAW RESPONSE (Call #2) END ---")
-
-        json2 = self._extract_first_json_obj(raw2)
-        result2 = json.loads(json2)
-        result2 = self._sanitize_llm_output_code(result2)
-
-        if "validation_code" not in result2 or not isinstance(result2["validation_code"], str):
-            raise ValueError("LLM did not return validation_code in Call #2.")
-
-        validation_code = result2["validation_code"]
-
-        # ============================================================
-        # 3) Validate on full dataset; print keep/drop; THEN save filtered outputs
-        # ============================================================
-        print("🧪 Running validation script on full dataset...")
+        sample_df = pd.read_csv(self.csv_path, nrows=20)
         full_df = pd.read_csv(self.csv_path)
-
-        # ✅ 用全量数据修正 metadata range / integer
-        refined_metadata = self._refine_metadata_with_full_data(full_df, llm_meta)
-
-        namespace = {"pd": pd, "np": np}
-        exec(validation_code, namespace)
-
-        if "verify" not in namespace or not callable(namespace["verify"]):
-            raise ValueError("validation_code must define a callable verify(df).")
-
-        raw_masks = namespace["verify"](full_df)
-        if not isinstance(raw_masks, list):
-            raise ValueError("verify(df) must return a list of boolean Series.")
-
-        # ✅ CID 对齐：从脚本中解析 CID 顺序，避免顺序/数量 mismatch
-        cid_pat = re.compile(r"#\s*CID\s*=\s*(\d+)\s*$")
-        code_lines = validation_code.splitlines()
-        code_cids = []
-        for ln in code_lines:
-            if "res.append" in ln:
-                m = cid_pat.search(ln)
-                if m:
-                    code_cids.append(int(m.group(1)))
-
-        cons_ids = [int(c["id"]) for c in cons_list if isinstance(c, dict) and "id" in c]
-
-        if len(raw_masks) != len(code_cids) or len(code_cids) != len(cons_ids):
-            print(f"⚠️ 警告：verify 返回规则数={len(raw_masks)} | code CID 行数={len(code_cids)} | constraints 数={len(cons_ids)}")
-            # 这里不“强行裁剪”，因为裁剪会再次引入错配
-            # 直接报错更安全：你宁可知道哪里不一致
-            raise ValueError("Mismatch between constraints count, CID-annotated res.append lines, and verify() outputs.")
-
-        # 建立 id -> constraint dict
-        id_to_cons = {int(c["id"]): c for c in cons_list}
-
-        kept_cids = set()
+        llm_meta = {}
         kept_constraints = []
+        rejected_constraints = []
+        seen_keys = set()
+        next_cid = 0
+        tokens = {"in": 0, "out": 0}
+
+        for round_idx in range(MAX_DISCOVERY_ROUNDS):
+            prompt_constraints = self._build_discovery_prompt(
+                sample_df=sample_df,
+                info_data=info_data,
+                verified_constraints=kept_constraints,
+                rejected_constraints=rejected_constraints,
+                round_idx=round_idx,
+            )
+
+            print(f"[Discovery {round_idx + 1}/{MAX_DISCOVERY_ROUNDS}] Requesting constraints")
+            msg = TextMessage(content=prompt_constraints, source="user")
+            resp = await self.agent.on_messages([msg], None)
+            raw = resp.chat_message.content
+
+            if hasattr(resp, 'models_usage') and resp.models_usage:
+                tokens["in"] += getattr(resp.models_usage, "prompt_tokens", 0) or 0
+                tokens["out"] += getattr(resp.models_usage, "completion_tokens", 0) or 0
+
+            try:
+                result = self._extract_constraint_result(raw)
+            except ValueError as exc:
+                print(
+                    f"Round {round_idx + 1} response could not be parsed: {exc}. "
+                    "Discarding this round without losing previously verified constraints."
+                )
+                continue
+            result = self._sanitize_llm_output_constraints(result)
+            round_meta = result.get("column_metadata", {})
+            if isinstance(round_meta, dict):
+                llm_meta.update(round_meta)
+
+            raw_constraints = result.get("constraints", [])
+            if not isinstance(raw_constraints, list):
+                raw_constraints = []
+
+            candidates = []
+            for c in raw_constraints:
+                if not isinstance(c, dict):
+                    continue
+                c["polarity"] = "valid"
+                try:
+                    c["formula"] = self._canonicalize_formula(c.get("formula", ""))
+                except ValueError as exc:
+                    c["formula"] = self._normalize_formula_ascii(c.get("formula", ""))
+                    c["_formula_error"] = str(exc)
+                c["cols"] = c.get("cols", []) or []
+                key = self._constraint_key(c)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                c["id"] = next_cid
+                next_cid += 1
+                candidates.append(c)
+
+            if not candidates:
+                print("No new constraints.")
+                break
+
+            print(f"Validating {len(candidates)} constraints")
+            round_kept, round_rejected = self._validate_candidate_constraints(full_df, candidates)
+
+            for c in round_kept:
+                print(f"Kept: {c.get('desc', '')}")
+            for c in round_rejected:
+                print(f"Dropped: {c.get('desc', '')} ({c.get('reason', '')})")
+
+            kept_constraints.extend(round_kept)
+            rejected_constraints.extend(round_rejected)
+
+            if not round_kept:
+                print("No verified constraints.")
+                break
+
+        refined_metadata = self._refine_metadata_with_full_data(full_df, llm_meta)
         cbg_list = []
-
-        for idx, cid in enumerate(code_cids):
-            mask = raw_masks[idx]
-            if not hasattr(mask, "sum"):
-                raise ValueError(f"verify output at index {idx} is not a pandas Series.")
-
-            count = int(mask.sum())
-            violation_rate = count / len(full_df)
-
-            cons = id_to_cons.get(cid, None)
-            desc = cons.get("desc", "") if isinstance(cons, dict) else f"CID={cid}"
-
-            # 你原先策略：violation_rate < 0.01 认为是“硬约束”
-            if violation_rate < 0.01:
-                print(f"   ✔️  Kept: {desc}")
-                kept_cids.add(cid)
-                if cons is not None:
-                    kept_constraints.append(cons)
-                    cbg_list.append({"constraint": desc, "involved_columns": cons.get("cols", [])})
-            else:
-                print(f"   ❌ Dropped: {desc} (Violation rate: {violation_rate:.4f})")
-
-        # ✅ 重构 verify_script：只保留 keep 的 CID 行
-        final_script = self._reconstruct_script_by_cid(validation_code, kept_cids)
-
-        # ============================================================
-        # 4) Save files (ONLY AFTER validation)
-        # ============================================================
+        for cons in kept_constraints:
+            cbg_list.append({"constraint": cons.get("desc", ""), "involved_columns": cons.get("cols", [])})
+        final_script = self._build_validation_script(kept_constraints)
         self._save_files(refined_metadata, kept_constraints, cbg_list, final_script)
 
         duration = time.time() - start_time
-        tokens = {"in": 0, "out": 0}
-        # 两次调用的 token 累加（有则加）
-        if hasattr(resp1, 'models_usage') and resp1.models_usage:
-            tokens["in"] += getattr(resp1.models_usage, "prompt_tokens", 0) or 0
-            tokens["out"] += getattr(resp1.models_usage, "completion_tokens", 0) or 0
-        if hasattr(resp2, 'models_usage') and resp2.models_usage:
-            tokens["in"] += getattr(resp2.models_usage, "prompt_tokens", 0) or 0
-            tokens["out"] += getattr(resp2.models_usage, "completion_tokens", 0) or 0
-
         self._update_stats(duration, tokens)
 
         print(f"\n--- Phase 1 Summary ---")
@@ -890,9 +676,9 @@ class STARPhase1:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="STAR Phase 1: Constraint Discovery")
+    parser = argparse.ArgumentParser(description="LCATS Phase 1: Constraint Discovery")
     parser.add_argument('--dataname', type=str, default='abalone', help='Name of the dataset')
     args = parser.parse_args()
 
-    kda = STARPhase1(data_name=args.dataname)
+    kda = LCATSPhase1(data_name=args.dataname)
     asyncio.run(kda.run())

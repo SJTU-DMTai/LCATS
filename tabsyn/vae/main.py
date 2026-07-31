@@ -13,7 +13,7 @@ import json
 import time
 
 from tabsyn.vae.model import Model_VAE, Encoder_model, Decoder_model
-from utils_train import preprocess, TabularDataset
+from tabsyn.data_utils import preprocess, TabularDataset
 
 warnings.filterwarnings('ignore')
 
@@ -158,54 +158,41 @@ def main(args):
         kl_loss = curr_loss_kl / curr_count
         
 
-        '''
-            Evaluation (通用分级早停版)
-        '''
+        """Validation and staged early stopping."""
         model.eval()
         with torch.no_grad():
             Recon_X_num, Recon_X_cat, mu_z, std_z = model(X_test_num, X_test_cat)
 
             val_mse_loss, val_ce_loss, val_kl_loss, val_acc = compute_loss(X_test_num, X_test_cat, Recon_X_num, Recon_X_cat, mu_z, std_z)
             
-            # 1. 组合 Loss：数值 + 分类 (这样更稳健)
             val_loss = val_mse_loss.item() + val_ce_loss.item()    
 
             scheduler.step(val_loss)
             
-            # --- 早停核心逻辑 ---
             
-            # 如果 Loss 创新低：保存模型，重置所有计数器
             if val_loss < best_train_loss:
                 best_train_loss = val_loss
-                patience = 0       # 重置调整 beta 的耐心
-                stop_counter = 0   # 重置早停的计数器
+                patience = 0
+                stop_counter = 0
                 torch.save(model.state_dict(), model_save_path)
                 print(f"Epoch {epoch}: Best Loss updated: {best_train_loss:.8f}")
             else:
                 patience += 1
                 
-                # 逻辑 A: 尝试调整 Beta (这是你原有的逻辑)
                 if patience == 10:
                     if beta > min_beta:
                         beta = beta * lambd
                         print(f"Epoch {epoch}: Loss plateaued. Reducing beta to {beta:.8f}")
                         
-                        # 【关键点】: 如果 Beta 变了，说明模型进入了新阶段。
-                        # 我们必须给它机会重新适应，所以把早停计数器清零！
                         stop_counter = 0 
-                        patience = 0 # 重置 patience 方便下次调整 beta
+                        patience = 0
                     
                     else:
-                        # 逻辑 B: Beta 已经降无可降了，且 Loss 还没动
-                        # 这时候才开始累计“真正的”早停计数
                         stop_counter += 1
-                        # 这里不需要重置 patience，保持它大于10的状态即可，避免重复进入逻辑A
                 
-                # 如果处于“Beta已触底”且“Loss不动”的状态超过了 50 轮
                 elif patience > 10 and beta <= min_beta:
                      stop_counter += 1
 
-                # 最终裁决
                 if stop_counter >= 50:
                     print(f"Early Stopping Triggered at Epoch {epoch}!")
                     print(f"Reason: Beta is at min ({beta:.8f}) and Loss hasn't improved for 50 epochs.")

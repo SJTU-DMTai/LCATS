@@ -1,0 +1,34 @@
+.DS_Store
+.env
+.idea/
+.vscode/
+__pycache__/
+*.py[cod]
+
+# Runtime outputs
+synthetic/*
+!synthetic/insurance/
+synthetic/insurance/*
+!synthetic/insurance/.gitkeep
+data/*/usage_stats.json
+data/*/llm_call_traces.jsonl
+data/*/metadata.json
+data/*/constraints.json
+data/*/cbg_list.json
+data/*/verify_script.py
+data/*/diagnostic_report.json
+data/*/exclusive_buckets.json
+data/*/clean_indices.json
+data/*/bucket_weights.json
+
+# Evaluation outputs
+eval/density/
+eval/quality/
+eval/mle/*/
+
+# Training checkpoints
+tabsyn/ckpt/
+tabsyn/vae/ckpt/
+*.ckpt
+*.pt
+*.pth

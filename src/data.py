@@ -309,7 +309,6 @@ def cat_encode(
         return (X, False)
 
     # Step 2. Encode.
-    #把sparse改成了sparse_output
     elif encoding == 'one-hot':
         ohe = sklearn.preprocessing.OneHotEncoder(
             handle_unknown='ignore', sparse_output=False, dtype=np.float32 # type: ignore[code]

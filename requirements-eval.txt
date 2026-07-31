@@ -1,0 +1,6 @@
+-r requirements-tabsyn.txt
+prdc
+rdt
+sdmetrics==0.11.1
+synthcity
+xgboost==1.7.6

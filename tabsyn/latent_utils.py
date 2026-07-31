@@ -3,7 +3,7 @@ import json
 import numpy as np
 import pandas as pd
 import torch
-from utils_train import preprocess
+from tabsyn.data_utils import preprocess
 from tabsyn.vae.model import Decoder_model 
 
 def get_input_train(args):
@@ -12,7 +12,7 @@ def get_input_train(args):
     curr_dir = os.path.dirname(os.path.abspath(__file__))
     dataset_dir = f'data/{dataname}'
 
-    with open(f'/root/autodl-tmp/tabsyn_new/data/{dataname}/info.json', 'r') as f:
+    with open(os.path.join(dataset_dir, 'info.json'), 'r') as f:
         info = json.load(f)
 
     ckpt_dir = f'{curr_dir}/ckpt/{dataname}/'
@@ -35,7 +35,7 @@ def get_input_generate(args):
     dataset_dir = f'data/{dataname}'
     ckpt_dir = f'{curr_dir}/ckpt/{dataname}'
 
-    with open(f'/root/autodl-tmp/tabsyn_new/data/{dataname}/info.json', 'r') as f:
+    with open(os.path.join(dataset_dir, 'info.json'), 'r') as f:
         info = json.load(f)
 
     task_type = info['task_type']
@@ -57,7 +57,10 @@ def get_input_generate(args):
     pre_decoder = Decoder_model(2, d_numerical, categories, 4, n_head = 1, factor = 32)
 
     decoder_save_path = f'{curr_dir}/vae/ckpt/{dataname}/decoder.pt'
-    pre_decoder.load_state_dict(torch.load(decoder_save_path))
+    # Decoder is used on CPU during inverse transformation. Mapping explicitly
+    # also makes CUDA-trained checkpoints portable to CPU-only environments.
+    decoder_state = torch.load(decoder_save_path, map_location="cpu")
+    pre_decoder.load_state_dict(decoder_state)
 
     info['pre_decoder'] = pre_decoder
     info['token_dim'] = token_dim
@@ -150,4 +153,3 @@ def process_invalid_id(syn_cat, min_cat, max_cat):
     syn_cat = np.clip(syn_cat, min_cat, max_cat)
 
     return syn_cat
-

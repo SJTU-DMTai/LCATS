@@ -20,7 +20,6 @@ def main(args):
     steps = args.steps
     save_path = args.save_path
 
-    # 确保输出目录存在
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
 
     train_z, _, _, ckpt_path, info, num_inverse, cat_inverse = get_input_generate(args)
@@ -32,24 +31,31 @@ def main(args):
     
     model = Model(denoise_fn = denoise_fn, hid_dim = train_z.shape[1]).to(device)
 
-    model.load_state_dict(torch.load(f'{ckpt_path}/model.pt'))
+    model_state = torch.load(
+        f'{ckpt_path}/model.pt',
+        map_location=torch.device(device),
+    )
+    model.load_state_dict(model_state)
 
-    print(f"🚀 [STAR Phase 2] Starting Sampling & Hook for {dataname}...")
+    print(f"Sampling: {dataname}")
     start_time = time.time()
 
     num_samples = train_z.shape[0]
     sample_dim = in_dim
 
-    # --- Hook 核心实现：捕获去噪轨迹 ---
     trajectory_data = []
     
     with torch.no_grad():
-        # 获取最终的潜变量结果
-        x_gen = sample(model.denoise_fn_D, num_samples, sample_dim)
+        x_gen = sample(
+            model.denoise_fn_D,
+            num_samples,
+            sample_dim,
+            num_steps=steps,
+            device=device,
+        )
         
-        print("🔍 Hooking: Decoding intermediate steps for Variance Attribution...")
+        print("Decoding uncertainty trajectory")
         
-        # 模拟 10 个观察点
         for i in range(10):
             noise_level = 0.1 * (1 - i/10)
             z_t = x_gen + torch.randn_like(x_gen) * noise_level
@@ -61,7 +67,6 @@ def main(args):
             df_t = recover_data(m_num, m_cat, m_target, info)
             trajectory_data.append(df_t.values)
 
-        # 计算方差
         num_cols = trajectory_data[0].shape[1]
         col_names = recover_data(m_num, m_cat, m_target, info).columns.tolist()
         E_scores = {}
@@ -79,7 +84,6 @@ def main(args):
             
             E_scores[col_names[j]] = float(variance)
 
-    # 归一化并保存 E.json
     max_e = max(E_scores.values()) if max(E_scores.values()) > 0 else 1.0
     normalized_E = {k: v / max_e for k, v in E_scores.items()}
 
@@ -87,7 +91,6 @@ def main(args):
     with open(e_json_path, 'w') as f:
         json.dump(normalized_E, f, indent=4)
     
-    # 保存最终生成的合成数据
     x_final = x_gen * 2 + mean.to(device)
     syn_data = x_final.float().cpu().numpy()
     syn_num, syn_cat, syn_target = split_num_cat_target(syn_data, info, num_inverse, cat_inverse, args.device) 
@@ -99,9 +102,8 @@ def main(args):
     syn_df.to_csv(save_path, index = False)
     
     end_time = time.time()
-    print(f'⏱️ Total Time: {end_time - start_time:.2f}s')
-    print(f'💾 Saved Synthetic Data: {save_path}')
-    print(f'💾 Saved Uncertainty Vector E: {e_json_path}')
+    print(f"Sampling time: {end_time - start_time:.2f}s")
+    print(f"Output: {save_path}")
 
 if __name__ == '__main__':
 

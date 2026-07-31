@@ -1,0 +1,16 @@
+autogen-agentchat
+autogen-ext[openai]
+category-encoders
+highspy
+icecream
+imbalanced-learn
+numpy
+openpyxl
+pandas
+pyomo
+scikit-learn
+scipy
+tomli-w
+torch
+xlrd
+zero

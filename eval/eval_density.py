@@ -33,13 +33,13 @@ def reorder(real_data, syn_data, info):
     real_cat_data = real_data[cat_col_idx]
 
     new_real_data = pd.concat([real_num_data, real_cat_data], axis=1)
-    new_real_data.columns = range(len(new_real_data.columns))
+    new_real_data.columns = [str(i) for i in range(len(new_real_data.columns))]
 
     syn_num_data = syn_data[num_col_idx]
     syn_cat_data = syn_data[cat_col_idx]
     
     new_syn_data = pd.concat([syn_num_data, syn_cat_data], axis=1)
-    new_syn_data.columns = range(len(new_syn_data.columns))
+    new_syn_data.columns = [str(i) for i in range(len(new_syn_data.columns))]
 
     
     metadata = info['metadata']
@@ -52,9 +52,9 @@ def reorder(real_data, syn_data, info):
 
     for i in range(len(new_real_data.columns)):
         if i < len(num_col_idx):
-            metadata['columns'][i] = columns[num_col_idx[i]]
+            metadata['columns'][str(i)] = columns[num_col_idx[i]]
         else:
-            metadata['columns'][i] = columns[cat_col_idx[i-len(num_col_idx)]]
+            metadata['columns'][str(i)] = columns[cat_col_idx[i-len(num_col_idx)]]
     
 
     return new_real_data, new_syn_data, metadata
@@ -112,7 +112,6 @@ if __name__ == '__main__':
 
     shapes = qual_report.get_details(property_name='Column Shapes')
     trends = qual_report.get_details(property_name='Column Pair Trends')
-    # 尝试获取 Coverage，如果不存在则使用 Data Validity
     try:
         coverages = diag_report.get_details('Coverage')
     except (ValueError, KeyError):
